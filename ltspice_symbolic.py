@@ -125,10 +125,25 @@ def main(argv: list[str] | None = None) -> None:
     print(f"      Output nodes: {netlist.output_nodes}")
     print(f"      Components  : {len(netlist.components)}")
 
+    # ── Step 2.5: simplify circuit for solver ────────────────────────────
+    from src.simplify import simplify_for_solver
+    simplified = simplify_for_solver(netlist)
+    n_orig = sum(1 for c in netlist.components     if c.type in ('R', 'C', 'L'))
+    n_simp = sum(1 for c in simplified.components  if c.type in ('R', 'C', 'L'))
+    if n_simp < n_orig:
+        print(f"      Simplified {n_orig} → {n_simp} R/C/L components "
+              f"({n_orig - n_simp} combined):")
+        for comp in simplified.components:
+            if '_combination_expr' in comp.params:
+                kind = comp.params['_combination_kind']
+                orig = ' + '.join(comp.params['_components']) if kind == 'series' \
+                       else ' || '.join(comp.params['_components'])
+                print(f"        {comp.name} ← {orig} ({kind})")
+
     # ── Step 3: build MNA ─────────────────────────────────────────────────
     print("[3/5] Building MNA equations …")
     from src.mna import build_mna
-    equations, unknowns = build_mna(netlist)
+    equations, unknowns = build_mna(simplified)
     print(f"      {len(equations)} equations, {len(unknowns)} unknowns")
 
     # ── Step 4: solve symbolically ────────────────────────────────────────
@@ -138,7 +153,7 @@ def main(argv: list[str] | None = None) -> None:
         print("[4/5] Solving symbolically with SymPy …")
         from src.sympy_solver import solve_with_sympy
         transfer_functions = solve_with_sympy(
-            equations, unknowns, netlist.output_nodes, netlist
+            equations, unknowns, simplified.output_nodes, simplified
         )
         if not transfer_functions:
             print("Error: SymPy produced no output.  Check that the circuit is well-formed.")
@@ -150,8 +165,8 @@ def main(argv: list[str] | None = None) -> None:
         from src.fortran_to_python import translate
 
         work_dir = str(asc_path.parent)
-        raw_tfs = solve_circuit(equations, unknowns, netlist.output_nodes,
-                                netlist, work_dir=work_dir)
+        raw_tfs = solve_circuit(equations, unknowns, simplified.output_nodes,
+                                simplified, work_dir=work_dir)
         if not raw_tfs:
             print("Error: Maxima produced no output.  Check the Maxima installation")
             print("       and that the circuit is well-formed.")
@@ -166,7 +181,7 @@ def main(argv: list[str] | None = None) -> None:
     from src.codegen import generate
 
     out_path = asc_path.with_name(asc_path.stem + '_analysis.py')
-    generate(netlist, transfer_functions, out_path)
+    generate(netlist, transfer_functions, out_path, simplified_netlist=simplified)
     print(f"      Written: {out_path}")
 
     print()

@@ -277,7 +277,9 @@ def parse_netlist(path: str) -> Netlist:
                 continue
             name, n1, n2, raw = parts[0], parts[1], parts[2], parts[3]
             v, display = resolve_val(raw)
-            components.append(Component('C', name.upper(), [n1, n2], v, display, {}))
+            # Capture model params e.g. Rser=0.1 (ESR) that prevent combination
+            extra = _split_params(parts[4:])
+            components.append(Component('C', name.upper(), [n1, n2], v, display, extra))
             all_nodes.update([n1, n2])
 
         # ── Inductor ──────────────────────────────────────────────────────
@@ -287,7 +289,9 @@ def parse_netlist(path: str) -> Netlist:
                 continue
             name, n1, n2, raw = parts[0], parts[1], parts[2], parts[3]
             v, display = resolve_val(raw)
-            components.append(Component('L', name.upper(), [n1, n2], v, display, {}))
+            # Capture model params e.g. Rser=0.1, Cpar=10p that prevent combination
+            extra = _split_params(parts[4:])
+            components.append(Component('L', name.upper(), [n1, n2], v, display, extra))
             all_nodes.update([n1, n2])
 
         # ── Voltage source ────────────────────────────────────────────────

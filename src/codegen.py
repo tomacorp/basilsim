@@ -15,7 +15,10 @@ from src.value_parser import parse_value
 
 # ── default-value lines ───────────────────────────────────────────────────────
 
-def _component_defaults(netlist: Netlist) -> list[str]:
+def _component_defaults(
+    netlist: Netlist,
+    simplified_netlist: Netlist | None = None,
+) -> list[str]:
     """Return Python assignment lines for all component default values."""
     lines: list[str] = []
     lines.append('# ── Default component values (edit to match your circuit) ──')
@@ -40,6 +43,26 @@ def _component_defaults(netlist: Netlist) -> list[str]:
             lines.append(f'ic_{name}   = 1e-3  # assumed IC (A) — set per operating point')
             lines.append(f'vt_{name}   = 26e-3  # thermal voltage at 300 K')
             lines.append(f'rpi_{name}  = beta_{name} * vt_{name} / ic_{name}')
+
+    # Emit derived-value lines for any combined components
+    if simplified_netlist is not None:
+        combined = [
+            c for c in simplified_netlist.components
+            if '_combination_expr' in c.params
+        ]
+        if combined:
+            lines.append('')
+            lines.append('# ── Derived values (series/parallel combinations) ──')
+            for comp in combined:
+                var  = comp.name.lower()
+                expr = comp.params['_combination_expr']
+                kind = comp.params['_combination_kind']
+                orig = (
+                    ' + '.join(comp.params['_components'])
+                    if kind == 'series'
+                    else ' || '.join(comp.params['_components'])
+                )
+                lines.append(f'{var} = {expr}  # {kind}: {orig}')
 
     return lines
 
@@ -118,7 +141,7 @@ class MainWindow(QMainWindow):
         self.node_checks: dict[str, QCheckBox] = {{}}
         for node in OUTPUT_NODES:
             cb = QCheckBox(node)
-            cb.setChecked(True)
+            cb.setChecked(node.upper() == 'VOUT')
             self.node_checks[node] = cb
             left_layout.addWidget(cb)
 
@@ -226,13 +249,14 @@ def generate(
     netlist: Netlist,
     transfer_functions: dict[str, str],   # {node: python_expr}
     output_path: Path,
+    simplified_netlist: Netlist | None = None,
 ) -> None:
     """Write the complete analysis Python file to output_path."""
 
     title = output_path.stem
 
     # Default-value block
-    default_lines = _component_defaults(netlist)
+    default_lines = _component_defaults(netlist, simplified_netlist)
     defaults_block = '\n'.join(default_lines)
 
     # Transfer-function functions

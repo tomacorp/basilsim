@@ -154,8 +154,9 @@ def parse_maxima_output(stdout: str, output_nodes: list[str]) -> dict[str, str]:
             current_node = m.group(1)
             expr_lines = []
         elif current_node is not None:
-            # Skip blank lines and Maxima prompt artefacts
-            if line and not line.startswith('(') and '(%' not in line:
+            # Fortran expression lines always start with whitespace (column 7+).
+            # Echoed script lines (ratsimp(...), quit(), etc.) do not.
+            if raw_line and raw_line[0] == ' ':
                 expr_lines.append(raw_line)
 
     # Save last block
@@ -167,22 +168,27 @@ def parse_maxima_output(stdout: str, output_nodes: list[str]) -> dict[str, str]:
 
 def _join_fortran(lines: list[str]) -> str:
     """
-    Join Fortran 77 continuation lines into a single expression string.
-    Continuation lines have a non-space character in column 6 (or Maxima
-    uses '     &' as a prefix).
+    Join Fortran continuation lines into a single expression string.
+
+    Maxima's fortran() uses two continuation styles:
+      - Fortran 90 style: '     &content' (5 spaces + ampersand in col 6)
+      - Fortran 77 style: '     Xcontent' (5 spaces + any non-space digit/char
+        in col 6, content from col 7 onward)
+
+    Both are detected by checking whether the raw line has exactly 5 leading
+    spaces followed by a non-space character in column 6 (0-indexed col 5).
+    The first 6 characters are stripped and the rest is appended.
     """
     joined = ''
     for line in lines:
-        # Maxima continuation: leading whitespace + '&'
         stripped = line.rstrip()
-        if re.match(r'^\s{5}&', stripped):
-            # Remove the 6-char prefix '     &' and append
-            joined += stripped[6:]
-        elif re.match(r'^\s+', stripped) and not joined:
+        # Continuation line: at least 6 chars, cols 0-4 all spaces, col 5 non-space
+        if len(stripped) >= 6 and stripped[:5] == '     ' and stripped[5] != ' ':
+            joined += stripped[6:].lstrip()
+        elif not joined:
             # First line: strip leading whitespace
             joined = stripped.strip()
-        elif re.match(r'^\s+', stripped):
-            # Subsequent content on new line without '&' — just append
+        else:
             joined += stripped.strip()
 
     return joined.strip()
