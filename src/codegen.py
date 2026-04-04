@@ -594,7 +594,7 @@ class MainWindow(QMainWindow):
         self.canvas.ax = ax
 
         f0        = self.f0_spin.value()
-        BW        = 48_000.0
+        BW        = 20_000.0
         N_PERIODS = 2
         N_POINTS  = 1000
 
