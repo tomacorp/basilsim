@@ -249,7 +249,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QFrame, QSlider, QGridLayout,
     QRadioButton, QButtonGroup, QStackedWidget,
 )
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 
@@ -294,8 +294,9 @@ class _AudioPlayer:
         self._ns     = np.array([1.0])
         self._ch     = np.array([4.0 / np.pi + 0j])  # coeffs * H_n, shape (K,)
         # Phase accumulator — written and read only by the callback thread
-        self._phi    = 0.0
-        self._stream = None
+        self._phi       = 0.0
+        self._stream    = None
+        self.clip_flag  = False   # set True by callback; read+cleared by GUI timer
 
     # Input square wave is placed at this level (dB below full scale).
     # Output amplitude is relative to this: a flat-response circuit plays
@@ -373,7 +374,9 @@ class _AudioPlayer:
         # y = Im[ sum_k  ch[k] * exp(j * harm_phi[:,k]) ]
         y = (ch[np.newaxis, :] * np.exp(1j * harm_phi)).sum(axis=1).imag
 
-        # Hard-clip to ±1.0 (protects speakers if circuit has large gain)
+        # Detect and flag clipping before hard-clamping
+        if np.any(np.abs(y) > 1.0):
+            self.clip_flag = True
         outdata[:, 0] = np.clip(y, -1.0, 1.0).astype(np.float32)
 
 
@@ -475,10 +478,20 @@ class MainWindow(QMainWindow):
         self._audio_btn.setCheckable(True)
         self._audio_btn.setFixedWidth(72)
         td_layout.addWidget(self._audio_btn)
+        self._clip_lbl = QLabel("CLIP")
+        self._clip_lbl.setFixedWidth(36)
+        self._clip_lbl.setAlignment(Qt.AlignCenter)
+        self._clip_lbl.setStyleSheet(
+            "background:#333; color:#666; border-radius:3px; font-weight:bold;")
+        td_layout.addWidget(self._clip_lbl)
         td_layout.addStretch()
 
         # audio state
         self._audio_player = _AudioPlayer()
+        self._clip_hold   = 0    # ticks remaining to display clip light
+        self._clip_timer  = QTimer(self)
+        self._clip_timer.setInterval(50)   # poll every 50 ms
+        self._clip_timer.timeout.connect(self._check_clip)
 
         self.ctrl_stack = QStackedWidget()
         self.ctrl_stack.addWidget(fd_ctrl)   # index 0
@@ -648,9 +661,28 @@ class MainWindow(QMainWindow):
                 self._audio_btn.setChecked(False)
                 return
             self._audio_btn.setText("\u23f9 Stop")
+            self._clip_timer.start()
         else:
             self._audio_btn.setText("\u25b6 Play")
+            self._clip_timer.stop()
             self._audio_player.stop()
+            self._clip_hold = 0
+            self._clip_lbl.setStyleSheet(
+                "background:#333; color:#666; border-radius:3px; font-weight:bold;")
+
+    def _check_clip(self) -> None:
+        """Called every 50 ms to update the clip indicator."""
+        HOLD_TICKS = 10   # hold lit for 10 × 50 ms = 500 ms after last clip
+        if self._audio_player.clip_flag:
+            self._audio_player.clip_flag = False
+            self._clip_hold = HOLD_TICKS
+        if self._clip_hold > 0:
+            self._clip_lbl.setStyleSheet(
+                "background:#ff2222; color:white; border-radius:3px; font-weight:bold;")
+            self._clip_hold -= 1
+        else:
+            self._clip_lbl.setStyleSheet(
+                "background:#333; color:#666; border-radius:3px; font-weight:bold;")
 
     def _update_audio_params(self) -> None:
         """Push current f0 and circuit response to the audio player.
