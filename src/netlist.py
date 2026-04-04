@@ -26,7 +26,7 @@ than '0' (ground) and the VIN node.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from src.value_parser import parse_value
 
@@ -35,6 +35,13 @@ _AUTO_NODE = re.compile(r'^N\d+$', re.IGNORECASE)
 
 # Detects a braced expression: {anything}
 _BRACED = re.compile(r'^\{(.+)\}$')
+
+
+@dataclass
+class SliderSpec:
+    param: str       # name as written in *.step (original case)
+    min_val: float
+    max_val: float
 
 
 @dataclass
@@ -50,10 +57,14 @@ class Component:
 @dataclass
 class Netlist:
     components: list[Component]
-    nodes: set[str]              # all nodes except '0'
-    vin_node: str                # node named 'VIN' (case-insensitive)
-    output_nodes: list[str]      # user-labelled nodes excluding VIN and 0
+    nodes: set[str]                          # all nodes except '0'
+    vin_node: str                            # node named 'VIN' (case-insensitive)
+    output_nodes: list[str]                  # user-labelled nodes excluding VIN and 0
     ground: str = '0'
+    params: dict[str, float] = field(default_factory=dict)       # resolved .param floats
+    param_exprs: dict[str, str] = field(default_factory=dict)    # name → Python expr
+    param_order: list[str] = field(default_factory=list)         # dependency order
+    sliders: list[SliderSpec] = field(default_factory=list)      # *.step sliders
 
 
 # ── SPICE expression evaluator ────────────────────────────────────────────────
@@ -71,6 +82,44 @@ _EXPR_SUFFIXES = [
     (re.compile(r'(\d+\.?\d*)[Pp](?![a-zA-Z])'),          1e-12),
     (re.compile(r'(\d+\.?\d*)[Ff](?![a-zA-Z])'),          1e-15),
 ]
+
+
+def raw_to_py_expr(raw: str, param_names: set[str]) -> str:
+    """
+    Convert a raw SPICE .param value string to a Python expression string.
+
+    - Outer braces are stripped.
+    - SPICE suffixes (k, Meg, u, n, p, f …) are replaced with float literals.
+    - Parameter name references are lowercased but NOT substituted with values,
+      so the result is a Python expression in terms of variable names.
+
+    Examples
+    --------
+    raw_to_py_expr('9k', {'RBASS1'})          → '9000.0'
+    raw_to_py_expr('{10.002k-RBASS1}', ...)   → '10002.0-rbass1'
+    raw_to_py_expr('{RBASS1}', {'RBASS1'})    → 'rbass1'
+    """
+    expr = raw.strip()
+    m = _BRACED.match(expr)
+    if m:
+        expr = m.group(1).strip()
+
+    # Replace SPICE suffixes with float literals
+    for pattern, mult in _EXPR_SUFFIXES:
+        expr = pattern.sub(
+            lambda mo, f=mult: str(float(mo.group(1)) * f), expr
+        )
+
+    # Lowercase parameter name references (longest first to avoid partial matches)
+    for name in sorted(param_names, key=len, reverse=True):
+        expr = re.sub(
+            r'(?<![a-zA-Z_])' + re.escape(name) + r'(?![a-zA-Z_0-9])',
+            name.lower(),
+            expr,
+            flags=re.IGNORECASE,
+        )
+
+    return expr
 
 
 def _eval_spice_expr(expr: str, params: dict[str, float]) -> float:
@@ -104,15 +153,19 @@ def _eval_spice_expr(expr: str, params: dict[str, float]) -> float:
     return float(eval(expr, {'__builtins__': {}}))  # noqa: S307
 
 
-def _resolve_params(raw_params: dict[str, str]) -> dict[str, float]:
+def _resolve_params(raw_params: dict[str, str]) -> tuple[dict[str, float], list[str]]:
     """
     Resolve all .param declarations to float values.
+
+    Returns (resolved_dict, order) where order is the list of param names in
+    the order they were successfully resolved (dependency order).
 
     Iterates until all params are resolved or no further progress can be made
     (which indicates a circular or undefined dependency).
     """
     resolved: dict[str, float] = {}
     unresolved = dict(raw_params)
+    order: list[str] = []
 
     for _ in range(len(unresolved) + 1):
         if not unresolved:
@@ -122,6 +175,7 @@ def _resolve_params(raw_params: dict[str, str]) -> dict[str, float]:
             try:
                 resolved[name] = _eval_spice_expr(raw, resolved)
                 del unresolved[name]
+                order.append(name)
                 progress = True
             except Exception:
                 continue  # dependency not yet available
@@ -131,7 +185,7 @@ def _resolve_params(raw_params: dict[str, str]) -> dict[str, float]:
                 f"dependency: {list(unresolved.keys())}"
             )
 
-    return resolved
+    return resolved, order
 
 
 # ── file helpers ──────────────────────────────────────────────────────────────
@@ -200,9 +254,29 @@ def _read_netlist_file(path: str) -> str:
 
 # ── parser ────────────────────────────────────────────────────────────────────
 
+# Regex for commented-out *.step param statements (slider definitions)
+_STEP_RE = re.compile(
+    r'^\s*\*\s*\.step\s+param\s+(\w+)\s+(\S+)\s+(\S+)',
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def parse_netlist(path: str) -> Netlist:
     """Parse a SPICE .net file and return a Netlist."""
     raw = _read_netlist_file(path)
+
+    # ── Collect *.step param slider definitions (scanned before comment strip) ──
+    sliders: list[SliderSpec] = []
+    for m in _STEP_RE.finditer(raw):
+        try:
+            sliders.append(SliderSpec(
+                param=m.group(1),
+                min_val=parse_value(m.group(2)),
+                max_val=parse_value(m.group(3)),
+            ))
+        except ValueError:
+            pass
+
     lines = _continuation_lines(raw)
 
     # ── Pass 1: collect .param declarations ──────────────────────────────
@@ -218,13 +292,17 @@ def parse_netlist(path: str) -> Netlist:
                 k, _, v = parts[1].partition('=')
                 raw_params[k.strip()] = v.strip()
 
-    # Resolve all params to floats
+    # Resolve all params to floats; build Python-expression map
     params: dict[str, float] = {}
+    param_order: list[str] = []
+    param_exprs: dict[str, str] = {}
     if raw_params:
         try:
-            params = _resolve_params(raw_params)
-            for name, val in params.items():
-                print(f"      .param {name} = {val}")
+            params, param_order = _resolve_params(raw_params)
+            param_names = set(raw_params.keys())
+            for name in param_order:
+                param_exprs[name] = raw_to_py_expr(raw_params[name], param_names)
+                print(f"      .param {name} = {params[name]}")
         except ValueError as exc:
             print(f"  [warn] {exc}")
 
@@ -360,4 +438,8 @@ def parse_netlist(path: str) -> Netlist:
         nodes=all_nodes,
         vin_node=vin_node,
         output_nodes=output_nodes,
+        params=params,
+        param_exprs=param_exprs,
+        param_order=param_order,
+        sliders=sliders,
     )

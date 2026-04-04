@@ -7,36 +7,110 @@ the netlist and writes a self-contained Python program.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
-from src.netlist import Netlist, Component
+from src.netlist import Netlist, Component, raw_to_py_expr
 from src.value_parser import parse_value
 
+# Regex to detect parameterised raw_value strings like '{RBASS1}=9000'
+_PARAM_EXPR_RE = re.compile(r'^\{(.*)\}=')
 
-# ── default-value lines ───────────────────────────────────────────────────────
+
+def _is_plain_number(s: str) -> bool:
+    try:
+        float(s)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def _component_py_expr(comp: Component, param_names: set[str]) -> str:
+    """
+    Return the Python expression for a component's value.
+
+    If the component's value came from a .param expression the expression is
+    returned in terms of parameter variable names (e.g. 'rbass1').
+    Otherwise the numeric float repr is returned.
+    """
+    m = _PARAM_EXPR_RE.match(comp.raw_value)
+    if m:
+        return raw_to_py_expr('{' + m.group(1) + '}', param_names)
+    return repr(comp.value) if comp.value is not None else '0'
+
+
+# ── default-value block ───────────────────────────────────────────────────────
 
 def _component_defaults(
     netlist: Netlist,
     simplified_netlist: Netlist | None = None,
 ) -> list[str]:
-    """Return Python assignment lines for all component default values."""
-    lines: list[str] = []
-    lines.append('# ── Default component values (edit to match your circuit) ──')
+    """
+    Return Python assignment lines for all component default values.
 
+    Emission order ensures variables are defined before they are used:
+      1. Fixed R/C/L values (plain numeric literals)
+      2. Leaf .param values (plain numeric, including slider defaults)
+      3. Derived .param expressions (reference other params)
+      4. Parameterised R/C/L values (reference param variables)
+      5. Q and X (opamp) comments
+      6. Combined component expressions (reference component variables)
+    """
+    param_names = set(netlist.params.keys())
+    slider_params = {s.param.upper() for s in netlist.sliders}
+
+    # Split R/C/L components into fixed (plain numeric) and parameterised
+    fixed_comps:  list[tuple[Component, str]] = []
+    param_comps:  list[tuple[Component, str]] = []
     for comp in netlist.components:
-        t    = comp.type
+        if comp.type not in ('R', 'C', 'L'):
+            continue
+        py_expr = _component_py_expr(comp, param_names)
+        if _is_plain_number(py_expr):
+            fixed_comps.append((comp, py_expr))
+        else:
+            param_comps.append((comp, py_expr))
+
+    lines: list[str] = []
+    lines.append('# ── Component values ──────────────────────────────────────────────────')
+
+    # 1. Fixed component values
+    for comp, py_expr in fixed_comps:
+        lines.append(f'{comp.name.lower()} = {py_expr}  # {comp.name} = {comp.raw_value}')
+
+    # 2 & 3. .param values in resolution order (leaf first, then derived)
+    if netlist.param_order:
+        lines.append('')
+        lines.append('# ── Parameters ────────────────────────────────────────────────────────')
+        # Leaf params (plain numeric) — sliders show a comment
+        for name in netlist.param_order:
+            expr = netlist.param_exprs.get(name, repr(netlist.params[name]))
+            if not _is_plain_number(expr):
+                continue
+            tag = '  # slider' if name.upper() in slider_params else ''
+            lines.append(f'{name.lower()} = {expr}{tag}')
+        # Derived params (expressions)
+        for name in netlist.param_order:
+            expr = netlist.param_exprs.get(name, repr(netlist.params[name]))
+            if _is_plain_number(expr):
+                continue
+            lines.append(f'{name.lower()} = {expr}  # .param {name}')
+
+    # 4. Parameterised component values
+    if param_comps:
+        lines.append('')
+        lines.append('# ── Parameterised component values ────────────────────────────────────')
+        for comp, py_expr in param_comps:
+            lines.append(f'{comp.name.lower()} = {py_expr}  # {comp.name} = {comp.raw_value}')
+
+    # 5. Q and X (opamp) — comments only
+    for comp in netlist.components:
         name = comp.name.lower()
-
-        if t in ('R', 'C', 'L'):
-            val_str = repr(comp.value) if comp.value is not None else '0'
-            lines.append(f'{name} = {val_str}  # {comp.name} = {comp.raw_value}')
-
-        elif t == 'X':
+        if comp.type == 'X':
             subckt = comp.params.get('subckt', '').lower()
             if subckt == 'opamp':
                 lines.append(f'# {comp.name}: ideal opamp (infinite gain, no rolloff)')
-
-        elif t == 'Q':
+        elif comp.type == 'Q':
             model = comp.params.get('model', '')
             lines.append(f'# BJT {comp.name}  model={model}')
             lines.append(f'beta_{name} = 100  # adjust to actual beta')
@@ -44,7 +118,7 @@ def _component_defaults(
             lines.append(f'vt_{name}   = 26e-3  # thermal voltage at 300 K')
             lines.append(f'rpi_{name}  = beta_{name} * vt_{name} / ic_{name}')
 
-    # Emit derived-value lines for any combined components
+    # 6. Combined component expressions
     if simplified_netlist is not None:
         combined = [
             c for c in simplified_netlist.components
@@ -52,7 +126,7 @@ def _component_defaults(
         ]
         if combined:
             lines.append('')
-            lines.append('# ── Derived values (series/parallel combinations) ──')
+            lines.append('# ── Series/parallel combinations ──────────────────────────────────────')
             for comp in combined:
                 var  = comp.name.lower()
                 expr = comp.params['_combination_expr']
@@ -67,13 +141,88 @@ def _component_defaults(
     return lines
 
 
+# ── slider / recompute block ──────────────────────────────────────────────────
+
+def _sliders_and_recompute(
+    netlist: Netlist,
+    simplified_netlist: Netlist | None = None,
+) -> str:
+    """
+    Generate the _SLIDERS dict, _fmt_spice helper, and _recompute_derived()
+    function for the analysis script.
+    """
+    param_names = set(netlist.params.keys())
+
+    # ── _SLIDERS dict ─────────────────────────────────────────────────────
+    slider_lines = ['_SLIDERS = {']
+    for s in netlist.sliders:
+        var = s.param.lower()
+        default = netlist.params.get(s.param, netlist.params.get(s.param.upper(), s.min_val))
+        slider_lines.append(
+            f"    {var!r}: {{'label': {s.param!r}, "
+            f"'min': {s.min_val!r}, 'max': {s.max_val!r}, "
+            f"'default': {default!r}}},"
+        )
+    slider_lines.append('}')
+
+    # ── _fmt_spice ────────────────────────────────────────────────────────
+    fmt_fn = '''\
+def _fmt_spice(val: float) -> str:
+    """Format a float as a SPICE-style string (e.g. 9000.0 → '9k')."""
+    if val == 0.0:
+        return '0'
+    abs_val = abs(val)
+    for sfx, scale in [('G', 1e9), ('Meg', 1e6), ('k', 1e3), ('', 1.0),
+                        ('m', 1e-3), ('u', 1e-6), ('n', 1e-9), ('p', 1e-12)]:
+        if abs_val >= scale:
+            return f'{val / scale:.4g}{sfx}'
+    return f'{val:.4g}'\
+'''
+
+    # ── _recompute_derived body ───────────────────────────────────────────
+    recompute_stmts: list[str] = []
+
+    # Derived .param expressions (in resolution order)
+    for name in netlist.param_order:
+        expr = netlist.param_exprs.get(name, '')
+        if not _is_plain_number(expr):
+            recompute_stmts.append(f'{name.lower()} = {expr}')
+
+    # Parameterised component values
+    for comp in netlist.components:
+        if comp.type not in ('R', 'C', 'L'):
+            continue
+        py_expr = _component_py_expr(comp, param_names)
+        if not _is_plain_number(py_expr):
+            recompute_stmts.append(f'{comp.name.lower()} = {py_expr}')
+
+    # Combined component expressions
+    if simplified_netlist is not None:
+        for comp in simplified_netlist.components:
+            if '_combination_expr' in comp.params:
+                recompute_stmts.append(
+                    f"{comp.name.lower()} = {comp.params['_combination_expr']}"
+                )
+
+    if recompute_stmts:
+        body_lines = ["    _code = ("]
+        for stmt in recompute_stmts:
+            body_lines.append(f"        {(stmt + chr(10))!r}")
+        body_lines.append("    )")
+        body_lines.append("    exec(_code, globals())  # noqa: S102")
+    else:
+        body_lines = ["    pass"]
+
+    recompute_fn = 'def _recompute_derived():\n' + '\n'.join(body_lines)
+
+    return '\n'.join(slider_lines) + '\n\n' + fmt_fn + '\n\n' + recompute_fn
+
+
 # ── transfer-function functions ───────────────────────────────────────────────
 
 def _tf_function(node: str, python_expr: str, netlist: Netlist) -> list[str]:
     """Return lines for one transfer-function function."""
     func_name = f'tf_{node.lower()}'
-
-    # Build argument list from component symbols referenced in the expression
     lines: list[str] = []
     lines.append(f'def {func_name}(freq):')
     lines.append(f'    s = 2j * np.pi * freq')
@@ -95,7 +244,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget,
     QVBoxLayout, QHBoxLayout, QCheckBox,
     QLabel, QDoubleSpinBox, QPushButton,
-    QScrollArea, QFrame,
+    QScrollArea, QFrame, QSlider, QGridLayout,
 )
 from PySide6.QtCore import Qt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -103,6 +252,9 @@ from matplotlib.figure import Figure
 
 # ══════════════════════════════════════════════════════════════════════════════
 {defaults}
+
+# ══════════════════════════════════════════════════════════════════════════════
+{sliders_block}
 
 # ══════════════════════════════════════════════════════════════════════════════
 {tf_functions}
@@ -185,6 +337,38 @@ class MainWindow(QMainWindow):
         # canvas
         self.canvas = MplCanvas()
         right_layout.addWidget(self.canvas)
+
+        # ── parameter sliders (below canvas, two columns) ─────────────────
+        self._sliders: dict[str, tuple] = {{}}
+        if _SLIDERS:
+            slider_panel = QWidget()
+            grid = QGridLayout(slider_panel)
+            grid.setContentsMargins(4, 6, 4, 4)
+            grid.setHorizontalSpacing(20)
+            grid.setVerticalSpacing(2)
+            for idx, (var, spec) in enumerate(_SLIDERS.items()):
+                row, col = divmod(idx, 2)
+                grp = QWidget()
+                hl  = QHBoxLayout(grp)
+                hl.setContentsMargins(0, 0, 0, 0)
+                lbl = QLabel(spec['label'] + ':')
+                lbl.setFixedWidth(70)
+                sl = QSlider(Qt.Horizontal)
+                sl.setRange(0, 99)
+                rng = spec['max'] - spec['min']
+                init_pos = round((spec['default'] - spec['min']) / rng * 99) if rng else 0
+                sl.setValue(init_pos)
+                val_lbl = QLabel(_fmt_spice(spec['default']))
+                val_lbl.setFixedWidth(58)
+                val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                hl.addWidget(lbl)
+                hl.addWidget(sl)
+                hl.addWidget(val_lbl)
+                grid.addWidget(grp, row, col)
+                self._sliders[var] = (sl, val_lbl, spec)
+                sl.valueChanged.connect(self._on_slider_changed)
+            right_layout.addWidget(slider_panel)
+
         root.addWidget(right)
 
         # connect checkboxes
@@ -192,6 +376,15 @@ class MainWindow(QMainWindow):
             cb.stateChanged.connect(self._update_visibility)
         self.phase_check.stateChanged.connect(self._plot)
 
+        self._plot()
+
+    def _on_slider_changed(self):
+        for var, (sl, val_lbl, spec) in self._sliders.items():
+            frac = sl.value() / 99.0
+            val  = spec['min'] + frac * (spec['max'] - spec['min'])
+            val_lbl.setText(_fmt_spice(val))
+            globals()[var] = val
+        _recompute_derived()
         self._plot()
 
     def _plot(self):
@@ -233,7 +426,7 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     win = MainWindow()
-    win.resize(1000, 600)
+    win.resize(1100, 700)
     win.show()
     sys.exit(app.exec())
 
@@ -259,6 +452,9 @@ def generate(
     default_lines = _component_defaults(netlist, simplified_netlist)
     defaults_block = '\n'.join(default_lines)
 
+    # Sliders / recompute block
+    sliders_block = _sliders_and_recompute(netlist, simplified_netlist)
+
     # Transfer-function functions
     tf_lines: list[str] = []
     for node in netlist.output_nodes:
@@ -277,6 +473,7 @@ def generate(
     source = _UI_TEMPLATE.format(
         title=title,
         defaults=defaults_block,
+        sliders_block=sliders_block,
         tf_functions=tf_block,
         node_map=node_map,
     )
