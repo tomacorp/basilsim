@@ -246,6 +246,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QCheckBox,
     QLabel, QDoubleSpinBox, QPushButton,
     QScrollArea, QFrame, QSlider, QGridLayout,
+    QRadioButton, QButtonGroup, QStackedWidget,
 )
 from PySide6.QtCore import Qt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -291,6 +292,18 @@ class MainWindow(QMainWindow):
         left_frame.setFixedWidth(180)
         left_layout = QVBoxLayout(left_frame)
         left_layout.setAlignment(Qt.AlignTop)
+
+        left_layout.addWidget(QLabel("<b>View mode</b>"))
+        self._mode_group = QButtonGroup(self)
+        self._fd_radio = QRadioButton("Frequency response")
+        self._td_radio = QRadioButton("Time domain")
+        self._fd_radio.setChecked(True)
+        self._mode_group.addButton(self._fd_radio)
+        self._mode_group.addButton(self._td_radio)
+        left_layout.addWidget(self._fd_radio)
+        left_layout.addWidget(self._td_radio)
+        left_layout.addSpacing(8)
+
         left_layout.addWidget(QLabel("<b>Output nodes</b>"))
 
         self.node_checks: dict[str, QCheckBox] = {{}}
@@ -315,27 +328,45 @@ class MainWindow(QMainWindow):
         right = QWidget()
         right_layout = QVBoxLayout(right)
 
-        # frequency controls
-        ctrl = QWidget()
-        ctrl_layout = QHBoxLayout(ctrl)
-        ctrl_layout.setContentsMargins(0, 0, 0, 0)
-        ctrl_layout.addWidget(QLabel("Start Hz:"))
+        # ── control row (stacked: freq-domain page / time-domain page) ──────
+        # Page 0: frequency-domain controls
+        fd_ctrl = QWidget()
+        fd_layout = QHBoxLayout(fd_ctrl)
+        fd_layout.setContentsMargins(0, 0, 0, 0)
+        fd_layout.addWidget(QLabel("Start Hz:"))
         self.f_start = QDoubleSpinBox()
         self.f_start.setRange(0.001, 1e9)
         self.f_start.setDecimals(2)
         self.f_start.setValue(20.0)
-        ctrl_layout.addWidget(self.f_start)
-        ctrl_layout.addWidget(QLabel("Stop Hz:"))
+        fd_layout.addWidget(self.f_start)
+        fd_layout.addWidget(QLabel("Stop Hz:"))
         self.f_stop = QDoubleSpinBox()
         self.f_stop.setRange(0.001, 1e9)
         self.f_stop.setDecimals(2)
         self.f_stop.setValue(20000.0)
-        ctrl_layout.addWidget(self.f_stop)
+        fd_layout.addWidget(self.f_stop)
         btn = QPushButton("Plot")
         btn.clicked.connect(self._plot)
-        ctrl_layout.addWidget(btn)
-        ctrl_layout.addStretch()
-        right_layout.addWidget(ctrl)
+        fd_layout.addWidget(btn)
+        fd_layout.addStretch()
+
+        # Page 1: time-domain controls
+        td_ctrl = QWidget()
+        td_layout = QHBoxLayout(td_ctrl)
+        td_layout.setContentsMargins(0, 0, 0, 0)
+        td_layout.addWidget(QLabel("Square wave f\u2080 (Hz):"))
+        self.f0_spin = QDoubleSpinBox()
+        self.f0_spin.setRange(40.0, 2000.0)
+        self.f0_spin.setDecimals(1)
+        self.f0_spin.setSingleStep(1.0)
+        self.f0_spin.setValue(440.0)
+        td_layout.addWidget(self.f0_spin)
+        td_layout.addStretch()
+
+        self.ctrl_stack = QStackedWidget()
+        self.ctrl_stack.addWidget(fd_ctrl)   # index 0
+        self.ctrl_stack.addWidget(td_ctrl)   # index 1
+        right_layout.addWidget(self.ctrl_stack)
 
         # canvas
         self.canvas = MplCanvas()
@@ -374,10 +405,12 @@ class MainWindow(QMainWindow):
 
         root.addWidget(right)
 
-        # connect checkboxes
+        # connect signals
         for cb in self.node_checks.values():
             cb.stateChanged.connect(self._update_visibility)
         self.phase_check.stateChanged.connect(self._plot)
+        self._fd_radio.toggled.connect(self._on_mode_changed)
+        self.f0_spin.valueChanged.connect(self._plot)
 
         self._plot()
 
@@ -390,7 +423,19 @@ class MainWindow(QMainWindow):
         _recompute_derived()
         self._plot()
 
+    def _on_mode_changed(self):
+        is_td = self._td_radio.isChecked()
+        self.ctrl_stack.setCurrentIndex(1 if is_td else 0)
+        self.phase_check.setEnabled(not is_td)
+        self._plot()
+
     def _plot(self):
+        if self._td_radio.isChecked():
+            self._plot_time()
+        else:
+            self._plot_freq()
+
+    def _plot_freq(self):
         # Clear the whole figure so twin axes from previous calls are removed
         self.canvas.fig.clear()
         ax = self.canvas.fig.add_subplot(111)
@@ -400,7 +445,7 @@ class MainWindow(QMainWindow):
         show_phase = self.phase_check.isChecked()
         ax2 = ax.twinx() if show_phase else None
         if ax2 is not None:
-            ax2.set_ylabel("Phase (°)", color="tab:orange")
+            ax2.set_ylabel("Phase (\u00b0)", color="tab:orange")
 
         for node, tf_func in OUTPUT_NODES.items():
             if not self.node_checks[node].isChecked():
@@ -418,6 +463,53 @@ class MainWindow(QMainWindow):
         ax.set_ylabel("Magnitude (dB)")
         ax.set_title("{title}")
         ax.grid(True, which="both", linestyle=":", alpha=0.5)
+        if any(cb.isChecked() for cb in self.node_checks.values()):
+            ax.legend()
+        self.canvas.fig.tight_layout()
+        self.canvas.draw()
+
+    def _plot_time(self):
+        self.canvas.fig.clear()
+        ax = self.canvas.fig.add_subplot(111)
+        self.canvas.ax = ax
+
+        f0        = self.f0_spin.value()
+        BW        = 48_000.0
+        N_PERIODS = 2
+        N_POINTS  = 1000
+
+        # Odd harmonics up to bandwidth
+        ns     = np.arange(1, int(BW / f0) + 1, 2)           # shape (K,)
+        fn     = ns * f0                                        # Hz, shape (K,)
+        coeffs = (4.0 / np.pi) / ns                            # shape (K,)
+
+        # Time axis: N_PERIODS full periods, in milliseconds for display
+        t      = np.linspace(0.0, N_PERIODS / f0, N_POINTS, endpoint=False)
+        t_ms   = t * 1000.0
+
+        # Phase matrix: shape (N_POINTS, K)
+        phase  = 2.0 * np.pi * fn[np.newaxis, :] * t[:, np.newaxis]
+
+        # Input band-limited square wave (gray dashed reference)
+        x = (coeffs * np.sin(phase)).sum(axis=1)
+        ax.plot(t_ms, x, color='0.70', linestyle='--', linewidth=1.0,
+                label='Input (sq. wave)')
+
+        # Output for each selected node
+        for node, tf_func in OUTPUT_NODES.items():
+            if not self.node_checks[node].isChecked():
+                continue
+            H_n = np.broadcast_to(
+                np.asarray(tf_func(fn), dtype=complex), fn.shape
+            )
+            y = ((coeffs * H_n)[np.newaxis, :] * np.exp(1j * phase)) \
+                    .sum(axis=1).imag
+            ax.plot(t_ms, y, label=node)
+
+        ax.set_xlabel("Time (ms)")
+        ax.set_ylabel("Amplitude")
+        ax.set_title(f"{{self.windowTitle()}}  \u2014  time domain  (f\u2080 = {{f0:.1f}} Hz)")
+        ax.grid(True, linestyle=':', alpha=0.5)
         if any(cb.isChecked() for cb in self.node_checks.values()):
             ax.legend()
         self.canvas.fig.tight_layout()
