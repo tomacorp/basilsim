@@ -154,10 +154,22 @@ def _sliders_and_recompute(
     param_names = set(netlist.params.keys())
 
     # ── _SLIDERS dict ─────────────────────────────────────────────────────
+    # Build a map from upper-case component name → value for the fallback below
+    _comp_values = {c.name.upper(): c.value for c in netlist.components
+                    if c.value is not None}
+
     slider_lines = ['_SLIDERS = {']
     for s in netlist.sliders:
         var = s.param.lower()
-        default = netlist.params.get(s.param, netlist.params.get(s.param.upper(), s.min_val))
+        # 1. .param resolved value (covers RBASS1, RMID1, …)
+        default = netlist.params.get(s.param) \
+               or netlist.params.get(s.param.upper())
+        # 2. Component value on the schematic (covers C4, C5, C2, …)
+        if default is None:
+            default = _comp_values.get(s.param.upper())
+        # 3. Fallback to range minimum
+        if default is None:
+            default = s.min_val
         slider_lines.append(
             f"    {var!r}: {{'label': {s.param!r}, "
             f"'min': {s.min_val!r}, 'max': {s.max_val!r}, "
