@@ -328,11 +328,13 @@ class _AudioPlayer:
     AUDIO_BW    = 20_000.0  # Hz — cap harmonics at hearing limit
 
     def __init__(self):
-        self._lock   = threading.Lock()
+        self._lock      = threading.Lock()
         # Parameters written by GUI thread, read by callback
-        self._f0     = 440.0
-        self._ns     = np.array([1.0])
-        self._ch     = np.array([4.0 / np.pi + 0j])  # coeffs * H_n, shape (K,)
+        self._f0        = 440.0
+        self._ns        = np.array([1.0])
+        self._ch        = np.array([4.0 / np.pi + 0j])  # target coeffs * H_n, shape (K,)
+        # Smoothed coefficients — written and read only by the callback thread
+        self._ch_smooth = None
         # Phase accumulator — written and read only by the callback thread
         self._phi       = 0.0
         self._stream    = None
@@ -363,6 +365,9 @@ class _AudioPlayer:
 
         ch = (coeffs * H_n * scale).astype(complex)
         with self._lock:
+            if len(ns) != len(self._ns):
+                # Harmonic count changed (f0 change): reset smooth state
+                self._ch_smooth = None
             self._f0 = float(f0)
             self._ns = ns
             self._ch = ch
@@ -397,9 +402,10 @@ class _AudioPlayer:
 
     def _callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
         with self._lock:
-            f0 = self._f0
-            ns = self._ns
-            ch = self._ch
+            f0          = self._f0
+            ns          = self._ns
+            ch_target   = self._ch
+            reset_smooth = self._ch_smooth is None or len(self._ch_smooth) != len(ch_target)
 
         SR   = self.SAMPLE_RATE
         dphi = 2.0 * np.pi * f0 / SR        # fundamental phase advance per sample
@@ -407,6 +413,13 @@ class _AudioPlayer:
         # Phase of the fundamental at each sample in this block
         phi_s = self._phi + dphi * np.arange(frames)   # shape (frames,)
         self._phi = (self._phi + dphi * frames) % (2.0 * np.pi)
+
+        # Smooth coefficients toward target (callback thread only)
+        if reset_smooth:
+            self._ch_smooth = ch_target.copy()
+        else:
+            self._ch_smooth += _SMOOTH_ALPHA * (ch_target - self._ch_smooth)
+        ch = self._ch_smooth
 
         # Harmonic phases: shape (frames, K)
         harm_phi = ns[np.newaxis, :] * phi_s[:, np.newaxis]
@@ -422,9 +435,9 @@ class _AudioPlayer:
 
 # ── WAV-file-through-filter support ──────────────────────────────────────────
 
-_FIR_L  = 2048   # FIR filter length in samples (~42.7 ms at 48 kHz)
-_OLA_M  = 4096   # overlap-add FFT size (must be >= _FIR_L + BLOCK_SIZE - 1)
-_N_FADE = 4      # crossfade duration on filter update (blocks ≈ 43 ms)
+_FIR_L       = 2048   # FIR filter length in samples (~42.7 ms at 48 kHz)
+_OLA_M       = 4096   # overlap-add FFT size (must be >= _FIR_L + BLOCK_SIZE - 1)
+_SMOOTH_ALPHA = 0.25  # per-block IIR smoothing coefficient (τ ≈ 37 ms at 48 kHz/512)
 
 
 def _design_fir(H_avg_func, L: int, SR: int) -> np.ndarray:
@@ -477,15 +490,14 @@ class _WavPlayer:
     BLOCK_SIZE  = _AudioPlayer.BLOCK_SIZE
 
     def __init__(self):
-        self._lock       = threading.Lock()
-        self._wav_data   = None    # np.ndarray float32 or None
-        self._wav_pos    = 0
-        self._H_FFT      = None    # current filter spectrum (rfft, length _OLA_M//2+1)
-        self._H_FFT_prev = None    # previous spectrum for crossfade
-        self._fade_left  = 0       # blocks remaining in crossfade
-        self._overlap    = np.zeros(_FIR_L - 1)
-        self._stream     = None
-        self.clip_flag   = False
+        self._lock        = threading.Lock()
+        self._wav_data    = None    # np.ndarray float32 or None
+        self._wav_pos     = 0
+        self._H_FFT       = None    # target filter spectrum, written by GUI thread
+        self._H_FFT_smooth = None   # smoothed spectrum, written only by callback thread
+        self._overlap     = np.zeros(_FIR_L - 1)
+        self._stream      = None
+        self.clip_flag    = False
 
     def has_wav(self) -> bool:
         with self._lock:
@@ -501,10 +513,7 @@ class _WavPlayer:
         h     = _design_fir(H_avg_func, _FIR_L, self.SAMPLE_RATE)
         H_new = np.fft.rfft(h, n=_OLA_M)
         with self._lock:
-            self._H_FFT_prev = self._H_FFT
-            self._H_FFT      = H_new
-            if self._H_FFT_prev is not None:
-                self._fade_left = _N_FADE
+            self._H_FFT = H_new
 
     def start(self) -> bool:
         if self._stream is not None:
@@ -530,14 +539,10 @@ class _WavPlayer:
 
     def _callback(self, outdata, frames, time_info, status):
         with self._lock:
-            wav    = self._wav_data
-            pos    = self._wav_pos
-            H_cur  = self._H_FFT
-            H_prev = self._H_FFT_prev
-            fade   = self._fade_left
-            if fade > 0:
-                self._fade_left -= 1
-        if wav is None or H_cur is None:
+            wav      = self._wav_data
+            pos      = self._wav_pos
+            H_target = self._H_FFT
+        if wav is None or H_target is None:
             outdata[:] = 0
             return
         # Read block (looping)
@@ -548,12 +553,12 @@ class _WavPlayer:
             block = np.concatenate([wav[pos:], wav[:end - len(wav)]])
         with self._lock:
             self._wav_pos = end % len(wav)
-        # Crossfade between old and new filter
-        if fade > 0 and H_prev is not None:
-            alpha = 1.0 - fade / _N_FADE
-            H_use = (1.0 - alpha) * H_prev + alpha * H_cur
+        # Smooth filter spectrum toward target (IIR, callback thread only)
+        if self._H_FFT_smooth is None:
+            self._H_FFT_smooth = H_target.copy()
         else:
-            H_use = H_cur
+            self._H_FFT_smooth += _SMOOTH_ALPHA * (H_target - self._H_FFT_smooth)
+        H_use = self._H_FFT_smooth
         # Overlap-add convolution
         X      = np.fft.rfft(block.astype(np.float64), n=_OLA_M)
         y_full = np.fft.irfft(X * H_use, n=_OLA_M)
