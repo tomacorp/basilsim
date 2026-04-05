@@ -456,10 +456,6 @@ def _load_wav_file(path: str) -> np.ndarray:
         data = data.astype(np.float32)
     if data.ndim > 1:
         data = data.mean(axis=1).astype(np.float32)
-    # Truncate to 30 s before resampling so long files don't stall
-    max_samples = int(SR_wav * 30.0)
-    if len(data) > max_samples:
-        data = data[:max_samples]
     if SR_wav != SR_out:
         g    = _math.gcd(SR_wav, SR_out)
         data = _ss.resample_poly(data, SR_out // g, SR_wav // g).astype(np.float32)
