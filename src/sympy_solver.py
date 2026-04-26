@@ -100,4 +100,18 @@ def solve_with_sympy(
         py_str = pycode(tf)
         results[node] = py_str
 
+    # Input impedances: Z_Vxxx = vin / i_vxxx
+    for comp in netlist.components:
+        if comp.type == 'V':
+            i_sym_name = f'i_{comp.name.lower()}'
+            i_sym = namespace.get(i_sym_name)
+            if i_sym is None:
+                continue
+            i_expr = sol_dict.get(i_sym)
+            if i_expr is None:
+                continue
+            z_key = f'Z_{comp.name.upper()}'
+            z_expr = sp.cancel(vin_sym / i_expr)
+            results[z_key] = pycode(z_expr)
+
     return results

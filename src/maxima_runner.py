@@ -84,6 +84,17 @@ def generate_maxima_script(
         lines.append(f'fortran({h_sym})$')
         lines.append('')
 
+    # Input impedances: Z_Vxxx = vin / i_vxxx
+    for comp in netlist.components:
+        if comp.type == 'V':
+            i_sym = f'i_{comp.name.lower()}'
+            z_key = f'Z_{comp.name.upper()}'
+            z_sym = f'z_{comp.name.lower()}'
+            lines.append(f'{z_sym}: ratsimp(vin / subst(sol, {i_sym}))$')
+            lines.append(f'print("==={z_key}===")$')
+            lines.append(f'fortran({z_sym})$')
+            lines.append('')
+
     lines.append('quit()$')
     return '\n'.join(lines)
 

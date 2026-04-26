@@ -335,7 +335,7 @@ from PySide6.QtWidgets import (
     QLabel, QDoubleSpinBox, QPushButton,
     QScrollArea, QFrame, QSlider, QGridLayout,
     QRadioButton, QButtonGroup, QStackedWidget,
-    QFileDialog,
+    QFileDialog, QComboBox,
 )
 from PySide6.QtCore import Qt, QTimer
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -372,6 +372,13 @@ except (ImportError, Exception):
 # Map node name → transfer-function callable
 OUTPUT_NODES = {{
 {node_map}}}
+
+# ══════════════════════════════════════════════════════════════════════════════
+{impedance_functions}
+
+# Map voltage-source name → impedance transfer-function callable
+IMPEDANCE_NODES = {{
+{impedance_map}}}
 
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -429,7 +436,7 @@ class _AudioPlayer:
     # Input square wave is placed at this level (dB below full scale).
     # Output amplitude is relative to this: a flat-response circuit plays
     # at exactly INPUT_DBFS; gain/cut in the circuit raises/lowers the level.
-    INPUT_DBFS = -15.0
+    INPUT_DBFS = -35.0
 
     def set_params(self, f0: float, ns: np.ndarray,
                    coeffs: np.ndarray, H_n: np.ndarray) -> None:
@@ -458,7 +465,7 @@ class _AudioPlayer:
             self._ns = ns
             self._ch = ch
 
-    def start(self) -> bool:
+    def start(self, device_index=None) -> bool:
         """Open and start the output stream. Returns False if sounddevice unavailable."""
         if self._stream is not None:
             return True
@@ -472,6 +479,7 @@ class _AudioPlayer:
             blocksize  = self.BLOCK_SIZE,
             channels   = 1,
             dtype      = 'float32',
+            device     = device_index,
             callback   = self._callback,
         )
         self._stream.start()
@@ -577,6 +585,28 @@ def _load_wav_file(path: str) -> np.ndarray:
     return data
 
 
+def _get_input_devices() -> list:
+    """Return [(device_index, name)] for every device that has input channels."""
+    try:
+        import sounddevice as sd
+        return [(i, d['name'])
+                for i, d in enumerate(sd.query_devices())
+                if d['max_input_channels'] > 0]
+    except Exception:
+        return []
+
+
+def _get_output_devices() -> list:
+    """Return [(device_index, name)] for every device that has output channels."""
+    try:
+        import sounddevice as sd
+        return [(i, d['name'])
+                for i, d in enumerate(sd.query_devices())
+                if d['max_output_channels'] > 0]
+    except Exception:
+        return []
+
+
 class _WavPlayer:
     """Stream a WAV file through a FIR circuit filter via overlap-add convolution.
 
@@ -613,7 +643,7 @@ class _WavPlayer:
         with self._lock:
             self._H_FFT = H_new
 
-    def start(self) -> bool:
+    def start(self, device_index=None) -> bool:
         if self._stream is not None:
             return True
         try:
@@ -622,7 +652,8 @@ class _WavPlayer:
             return False
         self._stream = sd.OutputStream(
             samplerate=self.SAMPLE_RATE, blocksize=self.BLOCK_SIZE,
-            channels=1, dtype='float32', callback=self._callback)
+            channels=1, dtype='float32', device=device_index,
+            callback=self._callback)
         self._stream.start()
         return True
 
@@ -666,6 +697,101 @@ class _WavPlayer:
             new_ov = np.zeros(_FIR_L - 1)
             new_ov[:_FIR_L - 1 - frames] = ov[frames:]        # slide old tail
             new_ov += y_full[frames : frames + _FIR_L - 1]    # add new tail
+            self._overlap = new_ov
+        y_out = y_out.astype(np.float32)
+        if np.any(np.abs(y_out) > 1.0):
+            self.clip_flag = True
+        outdata[:, 0] = np.clip(y_out, -1.0, 1.0)
+
+
+class _LiveInputPlayer:
+    """Route live audio input through the FIR circuit filter.
+
+    Opens a full-duplex sounddevice.Stream: audio arrives from the chosen
+    input device, passes through the overlap-add FIR filter (same design as
+    _WavPlayer), and is written to the default output device.
+
+    Filter parameters are updated from the GUI thread via set_filter_params;
+    the callback picks up changes immediately through IIR spectrum smoothing,
+    so there are no clicks when sliders move.
+    """
+
+    SAMPLE_RATE = 48_000
+    BLOCK_SIZE  = _AudioPlayer.BLOCK_SIZE
+
+    def __init__(self):
+        self._lock          = threading.Lock()
+        self._H_FFT         = None    # target filter spectrum, written by GUI thread
+        self._H_FFT_smooth  = None    # smoothed spectrum, callback thread only
+        self._overlap       = np.zeros(_FIR_L - 1)
+        self._stream        = None
+        self._device_index  = None    # None → system default input
+        self.clip_flag      = False
+
+    def set_filter_params(self, H_avg_func) -> None:
+        h     = _design_fir(H_avg_func, _FIR_L, self.SAMPLE_RATE)
+        H_new = np.fft.rfft(h, n=_OLA_M)
+        with self._lock:
+            self._H_FFT = H_new
+
+    def start(self, device_index=None, out_device_index=None) -> bool:
+        if self._stream is not None:
+            return True
+        try:
+            import sounddevice as sd
+        except ImportError:
+            return False
+        if device_index is not None:
+            self._device_index = device_index
+        self._overlap      = np.zeros(_FIR_L - 1)
+        self._H_FFT_smooth = None
+        try:
+            self._stream = sd.Stream(
+                samplerate = self.SAMPLE_RATE,
+                blocksize  = self.BLOCK_SIZE,
+                channels   = 1,
+                dtype      = 'float32',
+                device     = (self._device_index, out_device_index),
+                callback   = self._callback,
+            )
+            self._stream.start()
+        except Exception as exc:
+            print(f"[live] could not open input stream: {{exc}}")
+            self._stream = None
+            return False
+        return True
+
+    def stop(self) -> None:
+        if self._stream is not None:
+            self._stream.stop()
+            self._stream.close()
+            self._stream = None
+
+    def is_active(self) -> bool:
+        return self._stream is not None and self._stream.active
+
+    def _callback(self, indata, outdata, frames, time_info, status) -> None:
+        with self._lock:
+            H_target = self._H_FFT
+        if H_target is None:
+            outdata[:] = 0
+            return
+        block = indata[:, 0].astype(np.float64)
+        # IIR spectrum smoothing toward target (callback thread only)
+        if self._H_FFT_smooth is None:
+            self._H_FFT_smooth = H_target.copy()
+        else:
+            self._H_FFT_smooth += _SMOOTH_ALPHA * (H_target - self._H_FFT_smooth)
+        H_use = self._H_FFT_smooth
+        # Overlap-add convolution
+        X      = np.fft.rfft(block, n=_OLA_M)
+        y_full = np.fft.irfft(X * H_use, n=_OLA_M)
+        with self._lock:
+            ov     = self._overlap
+            y_out  = y_full[:frames] + ov[:frames]
+            new_ov = np.zeros(_FIR_L - 1)
+            new_ov[:_FIR_L - 1 - frames] = ov[frames:]
+            new_ov += y_full[frames : frames + _FIR_L - 1]
             self._overlap = new_ov
         y_out = y_out.astype(np.float32)
         if np.any(np.abs(y_out) > 1.0):
@@ -719,8 +845,24 @@ class MainWindow(QMainWindow):
             self.node_checks[node] = cb
             left_layout.addWidget(cb)
 
+        self._imp_checks: dict[str, QCheckBox] = {{}}
+        self._imp_phase_check = QCheckBox("Phase (\u00b0)")
+        self._imp_phase_check.setChecked(False)
+        if IMPEDANCE_NODES:
+            left_layout.addSpacing(8)
+            imp_sep = QFrame()
+            imp_sep.setFrameShape(QFrame.HLine)
+            left_layout.addWidget(imp_sep)
+            left_layout.addWidget(QLabel("<b>Input impedances</b>"))
+            for src in IMPEDANCE_NODES:
+                cb = QCheckBox(src)
+                cb.setChecked(False)
+                left_layout.addWidget(cb)
+                self._imp_checks[src] = cb
+            left_layout.addWidget(self._imp_phase_check)
+
         left_layout.addSpacing(16)
-        self.phase_check = QCheckBox("Phase (°)")
+        self.phase_check = QCheckBox("Phase (\u00b0)")
         self.phase_check.setChecked(False)
         left_layout.addWidget(self.phase_check)
 
@@ -754,6 +896,9 @@ class MainWindow(QMainWindow):
         btn = QPushButton("Plot")
         btn.clicked.connect(self._plot)
         fd_layout.addWidget(btn)
+        snap_btn = QPushButton("Snapshot")
+        snap_btn.clicked.connect(self._on_snapshot)
+        fd_layout.addWidget(snap_btn)
         fd_layout.addStretch()
 
         # Page 1: time-domain controls
@@ -765,11 +910,14 @@ class MainWindow(QMainWindow):
         self._src_group = QButtonGroup(self)
         self._src_tone = QRadioButton("Tone")
         self._src_wav  = QRadioButton("WAV file")
-        self._src_tone.setChecked(True)
+        self._src_live = QRadioButton("Live input")
+        self._src_live.setChecked(True)
         self._src_group.addButton(self._src_tone)
         self._src_group.addButton(self._src_wav)
+        self._src_group.addButton(self._src_live)
         td_layout.addWidget(self._src_tone)
         td_layout.addWidget(self._src_wav)
+        td_layout.addWidget(self._src_live)
         td_layout.addSpacing(8)
 
         # Tone source controls
@@ -798,6 +946,37 @@ class MainWindow(QMainWindow):
         self._wav_widget.setVisible(False)
         td_layout.addWidget(self._wav_widget)
 
+        # Live input source controls
+        self._live_widget = QWidget()
+        _live_hl = QHBoxLayout(self._live_widget)
+        _live_hl.setContentsMargins(0, 0, 0, 0)
+        _live_hl.addWidget(QLabel("Input:"))
+        self._dev_combo = QComboBox()
+        self._dev_combo.setMinimumWidth(160)
+        self._dev_combo.setMaximumWidth(240)
+        _live_hl.addWidget(self._dev_combo)
+        self._dev_refresh = QPushButton("\u21ba")
+        self._dev_refresh.setFixedWidth(28)
+        self._dev_refresh.setToolTip("Refresh input device list")
+        _live_hl.addWidget(self._dev_refresh)
+        self._live_widget.setVisible(False)
+        td_layout.addWidget(self._live_widget)
+
+        # Output device selector (always visible)
+        self._out_widget = QWidget()
+        _out_hl = QHBoxLayout(self._out_widget)
+        _out_hl.setContentsMargins(0, 0, 0, 0)
+        _out_hl.addWidget(QLabel("Output:"))
+        self._out_combo = QComboBox()
+        self._out_combo.setMinimumWidth(160)
+        self._out_combo.setMaximumWidth(240)
+        _out_hl.addWidget(self._out_combo)
+        self._out_refresh = QPushButton("\u21ba")
+        self._out_refresh.setFixedWidth(28)
+        self._out_refresh.setToolTip("Refresh output device list")
+        _out_hl.addWidget(self._out_refresh)
+        td_layout.addWidget(self._out_widget)
+
         td_layout.addSpacing(8)
         self._audio_btn = QPushButton("\u25b6 Play")
         self._audio_btn.setCheckable(True)
@@ -812,8 +991,9 @@ class MainWindow(QMainWindow):
         td_layout.addStretch()
 
         # audio state
-        self._audio_player = _AudioPlayer()
-        self._wav_player   = _WavPlayer()
+        self._audio_player      = _AudioPlayer()
+        self._wav_player        = _WavPlayer()
+        self._live_input_player = _LiveInputPlayer()
         self._clip_hold    = 0   # ticks remaining to display clip light
         self._clip_timer   = QTimer(self)
         self._clip_timer.setInterval(50)   # poll every 50 ms
@@ -830,6 +1010,8 @@ class MainWindow(QMainWindow):
 
         # ── parameter sliders (below canvas, two columns) ─────────────────
         self._sliders: dict[str, tuple] = {{}}
+        self._snapshot_lines: dict = {{}}      # node → (freq_array, mag_db_array)
+        self._snapshot_imp_lines: dict = {{}}  # src  → (freq_array, Z_complex_array)
         if _SLIDERS:
             slider_panel = QWidget()
             grid = QGridLayout(slider_panel)
@@ -864,13 +1046,22 @@ class MainWindow(QMainWindow):
         # connect signals
         for cb in self.node_checks.values():
             cb.stateChanged.connect(self._update_visibility)
+        for cb in self._imp_checks.values():
+            cb.stateChanged.connect(self._plot)
+        self._imp_phase_check.stateChanged.connect(self._plot)
         self.phase_check.stateChanged.connect(self._plot)
         self._fd_radio.toggled.connect(self._on_mode_changed)
         self.f0_spin.valueChanged.connect(self._plot)
         self._audio_btn.toggled.connect(self._toggle_audio)
         self._src_tone.toggled.connect(self._on_source_changed)
+        self._src_wav.toggled.connect(self._on_source_changed)
+        self._src_live.toggled.connect(self._on_source_changed)
+        self._dev_refresh.clicked.connect(self._populate_input_devices)
+        self._out_refresh.clicked.connect(self._populate_output_devices)
         self._load_wav_btn.clicked.connect(self._on_load_wav)
 
+        self._populate_input_devices()
+        self._populate_output_devices()
         self._plot()
 
     def _on_slider_changed(self):
@@ -899,35 +1090,129 @@ class MainWindow(QMainWindow):
     def _plot_freq(self):
         # Clear the whole figure so twin axes from previous calls are removed
         self.canvas.fig.clear()
-        ax = self.canvas.fig.add_subplot(111)
-        self.canvas.ax = ax
 
         freq = np.geomspace(self.f_start.value(), self.f_stop.value(), 500)
-        show_phase = self.phase_check.isChecked()
-        ax2 = ax.twinx() if show_phase else None
-        if ax2 is not None:
-            ax2.set_ylabel("Phase (\u00b0)", color="tab:orange")
+        show_phase     = self.phase_check.isChecked()
+        show_imp_phase = self._imp_phase_check.isChecked()
 
+        any_vol = (any(cb.isChecked() for cb in self.node_checks.values())
+                   or bool(self._snapshot_lines))
+        any_imp = (any(cb.isChecked() for cb in self._imp_checks.values())
+                   or bool(self._snapshot_imp_lines))
+        dual = any_vol and any_imp
+
+        if dual:
+            ax_vol      = self.canvas.fig.add_subplot(211)
+            ax_imp_main = self.canvas.fig.add_subplot(212)
+        elif any_vol:
+            ax_vol      = self.canvas.fig.add_subplot(111)
+            ax_imp_main = None
+        else:
+            ax_vol      = None
+            ax_imp_main = self.canvas.fig.add_subplot(111)
+        self.canvas.ax = ax_vol if ax_vol is not None else ax_imp_main
+
+        # ── Voltage magnitude / phase ─────────────────────────────────────
+        if ax_vol is not None:
+            ax2 = ax_vol.twinx() if show_phase else None
+            if ax2 is not None:
+                ax2.set_ylabel("Phase (\u00b0)", color="tab:orange")
+                ax2.tick_params(axis='y', labelcolor="tab:orange")
+
+            for node, tf_func in OUTPUT_NODES.items():
+                if not self.node_checks[node].isChecked():
+                    continue
+                H = np.broadcast_to(np.asarray(tf_func(freq)), freq.shape)
+                mag_db = 20 * np.log10(np.abs(H) + 1e-300)
+                ax_vol.plot(freq, mag_db, label=node)
+                if ax2 is not None:
+                    ax2.plot(freq, np.angle(H, deg=True),
+                             linestyle='--', color='tab:orange', alpha=0.6)
+
+            if self._snapshot_lines:
+                for node, (sf, sm) in self._snapshot_lines.items():
+                    ax_vol.plot(sf, sm, color='tab:red', linestyle='--',
+                                linewidth=1.5, alpha=0.75, label=f"{{node}} \u2744")
+
+            ax_vol.set_xscale("log")
+            ax_vol.set_ylim(self._ymin, self._ymax)
+            ax_vol.set_xlabel("Frequency (Hz)")
+            ax_vol.set_ylabel("Magnitude (dB)")
+            ax_vol.set_title("{title}")
+            ax_vol.grid(True, which="both", linestyle=":", alpha=0.5)
+            if (any(cb.isChecked() for cb in self.node_checks.values())
+                    or self._snapshot_lines):
+                ax_vol.legend()
+
+        # ── Impedance magnitude / phase ───────────────────────────────────
+        if ax_imp_main is not None:
+            ax_imp_ph = ax_imp_main.twinx() if show_imp_phase else None
+            if ax_imp_ph is not None:
+                ax_imp_ph.set_ylabel("Phase (\u00b0)", color="tab:orange")
+                ax_imp_ph.tick_params(axis='y', labelcolor="tab:orange")
+
+            ax_imp_main.set_ylabel("Impedance (\u03a9)", color="tab:blue")
+            ax_imp_main.tick_params(axis='y', labelcolor="tab:blue")
+            ax_imp_main.set_yscale('log')
+
+            for src, tf_func in IMPEDANCE_NODES.items():
+                if not self._imp_checks[src].isChecked():
+                    continue
+                Z = np.broadcast_to(np.asarray(tf_func(freq)), freq.shape)
+                ax_imp_main.plot(freq, np.abs(Z), color="tab:blue",
+                                 label=f"Z({{src}})")
+                if ax_imp_ph is not None:
+                    ax_imp_ph.plot(freq, np.angle(Z, deg=True),
+                                   linestyle='--', color='tab:orange', alpha=0.6)
+
+            if self._snapshot_imp_lines:
+                for src, (sf, sZ) in self._snapshot_imp_lines.items():
+                    ax_imp_main.plot(sf, np.abs(sZ), color='tab:red',
+                                     linestyle='--', linewidth=1.5, alpha=0.75,
+                                     label=f"Z({{src}}) \u2744")
+                    if ax_imp_ph is not None:
+                        ax_imp_ph.plot(sf, np.angle(sZ, deg=True),
+                                       linestyle=':', color='tab:red',
+                                       linewidth=1.5, alpha=0.75)
+
+            ax_imp_main.set_xscale("log")
+            ax_imp_main.set_xlabel("Frequency (Hz)")
+            ax_imp_main.grid(True, which="both", linestyle=":", alpha=0.5)
+            if (any(cb.isChecked() for cb in self._imp_checks.values())
+                    or self._snapshot_imp_lines):
+                ax_imp_main.legend(loc="upper right")
+
+        self.canvas.fig.tight_layout()
+        self.canvas.draw()
+
+    def _on_snapshot(self):
+        import datetime
+        freq = np.geomspace(self.f_start.value(), self.f_stop.value(), 500)
+        self._snapshot_lines = {{}}
         for node, tf_func in OUTPUT_NODES.items():
             if not self.node_checks[node].isChecked():
                 continue
             H = np.broadcast_to(np.asarray(tf_func(freq)), freq.shape)
             mag_db = 20 * np.log10(np.abs(H) + 1e-300)
-            ax.plot(freq, mag_db, label=node)
-            if ax2 is not None:
-                phase = np.angle(H, deg=True)
-                ax2.plot(freq, phase, linestyle='--', color='tab:orange', alpha=0.6)
+            self._snapshot_lines[node] = (freq.copy(), mag_db.copy())
 
-        ax.set_xscale("log")
-        ax.set_ylim(self._ymin, self._ymax)
-        ax.set_xlabel("Frequency (Hz)")
-        ax.set_ylabel("Magnitude (dB)")
-        ax.set_title("{title}")
-        ax.grid(True, which="both", linestyle=":", alpha=0.5)
-        if any(cb.isChecked() for cb in self.node_checks.values()):
-            ax.legend()
-        self.canvas.fig.tight_layout()
-        self.canvas.draw()
+        self._snapshot_imp_lines = {{}}
+        for src, tf_func in IMPEDANCE_NODES.items():
+            if not self._imp_checks[src].isChecked():
+                continue
+            Z = np.broadcast_to(np.asarray(tf_func(freq)), freq.shape).copy()
+            self._snapshot_imp_lines[src] = (freq.copy(), Z)
+
+        now = datetime.datetime.now().isoformat(timespec='seconds')
+        yaml_lines = [f"timestamp: '{{now}}'"]
+        for var, (sl, _lbl, spec) in self._sliders.items():
+            frac = sl.value() / 99.0
+            val  = spec['min'] + frac * (spec['max'] - spec['min'])
+            yaml_lines.append(f"{{var}}: {{val!r}}")
+        with open("latest_values.yaml", "w") as fh:
+            fh.write("\\n".join(yaml_lines) + "\\n")
+
+        self._plot()
 
     def _plot_time(self):
         self.canvas.fig.clear()
@@ -982,10 +1267,52 @@ class MainWindow(QMainWindow):
 
     # ── audio ─────────────────────────────────────────────────────────────
 
+    def _populate_input_devices(self) -> None:
+        """Refresh the combo box with currently available audio input devices."""
+        prev = self._dev_combo.currentData()
+        self._dev_combo.blockSignals(True)
+        self._dev_combo.clear()
+        devices = _get_input_devices()
+        if not devices:
+            self._dev_combo.addItem("(no input devices found)", None)
+            self._dev_combo.setEnabled(False)
+        else:
+            self._dev_combo.setEnabled(True)
+            for hw_idx, name in devices:
+                self._dev_combo.addItem(name, hw_idx)
+            # Try to restore the previously selected device
+            for i in range(self._dev_combo.count()):
+                if self._dev_combo.itemData(i) == prev:
+                    self._dev_combo.setCurrentIndex(i)
+                    break
+        self._dev_combo.blockSignals(False)
+
+    def _populate_output_devices(self) -> None:
+        """Refresh the combo box with currently available audio output devices."""
+        prev = self._out_combo.currentData()
+        self._out_combo.blockSignals(True)
+        self._out_combo.clear()
+        devices = _get_output_devices()
+        if not devices:
+            self._out_combo.addItem("(no output devices found)", None)
+            self._out_combo.setEnabled(False)
+        else:
+            self._out_combo.setEnabled(True)
+            for hw_idx, name in devices:
+                self._out_combo.addItem(name, hw_idx)
+            # Try to restore the previously selected device
+            for i in range(self._out_combo.count()):
+                if self._out_combo.itemData(i) == prev:
+                    self._out_combo.setCurrentIndex(i)
+                    break
+        self._out_combo.blockSignals(False)
+
     def _on_source_changed(self) -> None:
-        is_wav = self._src_wav.isChecked()
-        self._tone_widget.setVisible(not is_wav)
+        is_wav  = self._src_wav.isChecked()
+        is_live = self._src_live.isChecked()
+        self._tone_widget.setVisible(not is_wav and not is_live)
         self._wav_widget.setVisible(is_wav)
+        self._live_widget.setVisible(is_live)
         if self._audio_btn.isChecked():
             self._audio_btn.setChecked(False)   # stop via _toggle_audio
 
@@ -1034,15 +1361,21 @@ class MainWindow(QMainWindow):
     def _toggle_audio(self, checked: bool) -> None:
         if checked:
             self._update_audio_params()
+            out_idx = self._out_combo.currentData()
             if self._src_wav.isChecked():
                 if not self._wav_player.has_wav():
                     self._audio_btn.setChecked(False)
                     return
-                if not self._wav_player.start():
+                if not self._wav_player.start(device_index=out_idx):
+                    self._audio_btn.setChecked(False)
+                    return
+            elif self._src_live.isChecked():
+                in_idx = self._dev_combo.currentData()
+                if not self._live_input_player.start(device_index=in_idx, out_device_index=out_idx):
                     self._audio_btn.setChecked(False)
                     return
             else:
-                if not self._audio_player.start():
+                if not self._audio_player.start(device_index=out_idx):
                     self._audio_btn.setChecked(False)
                     return
             self._audio_btn.setText("\u23f9 Stop")
@@ -1052,6 +1385,7 @@ class MainWindow(QMainWindow):
             self._clip_timer.stop()
             self._audio_player.stop()
             self._wav_player.stop()
+            self._live_input_player.stop()
             self._clip_hold = 0
             self._clip_lbl.setStyleSheet(
                 "background:#333; color:#666; border-radius:3px; font-weight:bold;")
@@ -1059,9 +1393,11 @@ class MainWindow(QMainWindow):
     def _check_clip(self) -> None:
         """Called every 50 ms to update the clip indicator."""
         HOLD_TICKS = 10   # hold lit for 10 × 50 ms = 500 ms after last clip
-        clipping = self._audio_player.clip_flag or self._wav_player.clip_flag
-        self._audio_player.clip_flag = False
-        self._wav_player.clip_flag   = False
+        clipping = (self._audio_player.clip_flag or self._wav_player.clip_flag
+                    or self._live_input_player.clip_flag)
+        self._audio_player.clip_flag       = False
+        self._wav_player.clip_flag         = False
+        self._live_input_player.clip_flag  = False
         if clipping:
             self._clip_hold = HOLD_TICKS
         if self._clip_hold > 0:
@@ -1100,10 +1436,12 @@ class MainWindow(QMainWindow):
         H_avg_func = self._build_H_avg_func()
         if H_avg_func is not None:
             self._wav_player.set_filter_params(H_avg_func)
+            self._live_input_player.set_filter_params(H_avg_func)
 
     def closeEvent(self, event):
         self._audio_player.stop()
         self._wav_player.stop()
+        self._live_input_player.stop()
         event.accept()
 
 
@@ -1146,7 +1484,7 @@ def generate(
     # Sliders / recompute block
     sliders_block = _sliders_and_recompute(netlist, simplified_netlist)
 
-    # Transfer-function functions
+    # Transfer-function functions (voltage nodes)
     tf_lines: list[str] = []
     for node in netlist.output_nodes:
         expr = transfer_functions.get(node, '0.0  # Maxima did not solve this node')
@@ -1161,12 +1499,25 @@ def generate(
     ]
     node_map = '\n'.join(node_map_lines) + '\n'
 
+    # Impedance transfer functions (Z_* keys)
+    imp_keys = [k for k in transfer_functions if k.startswith('Z_')]
+    imp_lines: list[str] = []
+    for key in imp_keys:
+        imp_lines.extend(_tf_function(key, transfer_functions[key], netlist))
+        imp_lines.append('')
+    imp_block = '\n'.join(imp_lines)
+
+    imp_map_lines = [f"    '{key}': tf_{key.lower()}," for key in imp_keys]
+    impedance_map = '\n'.join(imp_map_lines) + '\n' if imp_map_lines else ''
+
     source = _UI_TEMPLATE.format(
         title=title,
         defaults=defaults_block,
         sliders_block=sliders_block,
         tf_functions=tf_block,
         node_map=node_map,
+        impedance_functions=imp_block,
+        impedance_map=impedance_map,
     )
 
     output_path.write_text(source, encoding='utf-8')
